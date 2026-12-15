@@ -1,0 +1,841 @@
+name: Build MHUSIQ Android
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      version_name:
+        description: "versionName (e.g. 1.0.0). Empty = value in app/build.gradle.kts"
+        required: false
+        default: ""
+      version_code:
+        description: "versionCode (integer, must increase every release). Empty = GitHub run number"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mhusiq-build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NDK_VERSION: "30.0.16248370"
+  CMAKE_VERSION: "3.22.1"
+  ANDROID_PLATFORM: "android-36"
+  # Every step writes its full output to $LOGDIR/*.log; the "Collect logs" step builds ERRORS-summary.txt
+  # and the whole folder is uploaded as an artifact (always, also when the build fails).
+  LOGDIR: ${{ github.workspace }}/logs
+
+jobs:
+
+  # Run the platform-independent production DSP on every push/PR. This catches
+  # signal-processing regressions without requiring an Android device or SDK.
+  dsp-host-tests:
+    name: Native DSP host tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+      - name: Prepare project source (repository files or uploaded ZIP)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! -f ./gradlew ]]; then
+            shopt -s nullglob
+            candidates=()
+            for archive in ./*.zip; do
+              if unzip -Z1 "$archive" | grep -Eq '(^|/)gradlew$'; then
+                candidates+=("$archive")
+              fi
+            done
+            if [[ ${#candidates[@]} -ne 1 ]]; then
+              echo "Expected project files at the repository root, or exactly ONE project ZIP (containing gradlew) at the root; found ${#candidates[@]}. Delete older project ZIPs from the repository and run again."
+              exit 1
+            fi
+            mkdir -p "$RUNNER_TEMP/mhusiq-source"
+            unzip -q "${candidates[0]}" -d "$RUNNER_TEMP/mhusiq-source"
+            wrapper="$(find "$RUNNER_TEMP/mhusiq-source" -type f -name gradlew -print -quit)"
+            [[ -n "$wrapper" ]] || { echo "gradlew not found after extracting project ZIP"; exit 1; }
+            project_root="$(dirname "$wrapper")"
+            cp -a "$project_root"/. "$GITHUB_WORKSPACE"/
+          fi
+          test -f ./gradlew
+          test -f ./build_ffmpeg.sh
+          test -f ./.github/workflows/build.yml
+          chmod +x ./gradlew ./build_ffmpeg.sh ./tools/*.sh
+      - name: Install host compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang python3-numpy
+      - name: Verify Python tooling (numpy)
+        # The dither-shaper design script needs numpy. Fail here, with a clear message, instead of deep inside
+        # the consistency checks. Falls back to pip if the apt package is not visible to python3.
+        run: |
+          if ! python3 -c "import numpy" 2>/dev/null; then
+            echo "apt python3-numpy not importable; falling back to pip"
+            python3 -m pip install --break-system-packages numpy
+          fi
+          python3 -c "import sys, numpy; print('python', sys.version.split()[0], '| numpy', numpy.__version__)"
+      - name: Run deterministic DSP tests
+        run: |
+          chmod +x tools/dsp_harness/run.sh tools/*.sh tools/*.py
+          tools/dsp_harness/run.sh
+          tools/verify_output_resampler.sh
+      - name: Verify Phase 128 Vulkan HDR surface capabilities
+        run: tools/verify_phase128_vulkan_hdr_surface_caps.sh
+      - name: Phase 127 Vulkan HDR output negotiation host tests
+        run: tools/verify_phase127_vulkan_hdr_output.sh
+      - name: Verify Phase 129 HDR swapchain and metadata integration
+        run: tools/verify_phase129_vulkan_hdr_swapchain.sh
+      - name: Verify Phase 130 HDR transfer matching
+        run: tools/verify_phase130_vulkan_transfer_match.sh
+      - name: Validate Vulkan video shaders (glslang)
+        run: |
+          sudo apt-get update && sudo apt-get install -y glslang-tools
+          REQUIRE_GLSLANG=1 python3 tools/verify_vulkan_shader_glsl.py
+      - name: Verify Phase 131 Vulkan HDR-to-SDR tone mapping
+        run: tools/verify_phase131_vulkan_hdr_sdr_tonemap.sh
+      - name: Verify Phase 132 Vulkan per-frame colorimetry wiring
+        run: tools/verify_phase132_vulkan_colorimetry.sh
+      - name: Verify Phase 133 Video Player Vulkan backend wiring
+        run: tools/verify_phase133_video_player_vulkan_wiring.sh
+      - name: Verify Phase 134 Vulkan opt-in gating and fallback
+        run: tools/verify_phase134_vulkan_gating.sh
+      - name: Verify Phase 135 software deinterlacing
+        run: tools/verify_phase135_deinterlace.sh
+      - name: Verify Phase 136 crash log and device tests
+        run: tools/verify_phase136_crash_log_and_device_tests.sh
+      - name: Verify Phase 138 pitch, rotation and subtitle cleanup
+        run: tools/verify_phase138_pitch_rotation_subtitle_cleanup.sh
+      - name: Verify Phase 139 online subtitle search
+        run: tools/verify_phase139_subtitle_search.sh
+      - name: Verify Phase 179 stream HDR metadata
+        run: tools/verify_phase179_hdr_stream_metadata.sh
+      - name: Verify Phase 180 Vulkan reliability (frame slots, recreation)
+        run: tools/verify_phase180_vulkan_reliability.sh
+      - name: Verify Phase 181 Dolby Vision / HDR10+ routing
+        run: tools/verify_phase181_dynamic_hdr.sh
+      - name: Verify Phase 182 HDR status block
+        run: tools/verify_phase182_hdr_status.sh
+      - name: Verify Phase 189-193 player fixes (host tests)
+        run: |
+          g++ -std=c++17 -O2 -o /tmp/test_av_picture_policy tools/test_av_picture_policy.cpp && /tmp/test_av_picture_policy
+          g++ -std=c++17 -O2 -o /tmp/test_av_buffer_policy tools/test_av_buffer_policy.cpp && /tmp/test_av_buffer_policy
+          python3 tools/verify_phase191_open_with.py
+          g++ -std=c++17 -O2 -o /tmp/test_av_stereo3d tools/test_av_stereo3d.cpp && /tmp/test_av_stereo3d
+      - name: Run EQ accuracy gate (measured response vs ideal analog filters)
+        run: bash tools/verify_eq_accuracy.sh
+      - name: Run DSP tests with sanitizers
+        env:
+          SANITIZE: "1"
+        run: tools/dsp_harness/run.sh
+      - name: Run source and JNI consistency checks
+        run: |
+          python3 tools/verify_dsp_phase4.py
+          python3 tools/verify_jni_consistency.py
+          python3 tools/verify_output_phase8.py
+          tools/verify_output_resampler.sh
+          bash tools/verify_crossfade.sh
+          bash tools/verify_dsd.sh
+          bash tools/verify_native_engine.sh
+          bash tools/verify_phase16.sh
+          bash tools/verify_release_readiness.sh
+          bash tools/verify_dither_modes.sh
+          bash tools/verify_soft_gain.sh
+          python3 tools/verify_audio_monitor_layout.py
+          python3 tools/verify_effect_accordion.py
+
+  # FFmpeg and the Video-only libass subtitle stack are built from source once per ABI and cached.
+  # The cache key includes both build scripts and the NDK version so dependency changes cannot reuse
+  # stale/incomplete archives. The APK job requires the full subtitle stack for both configured ABIs.
+  # GitHub deletes a cache entry that was not used for 7 days; the next run then rebuilds it once.
+  ffmpeg:
+    name: FFmpeg (${{ matrix.abi }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash          # = bash -eo pipefail, so a failure before "| tee" still fails the step
+    strategy:
+      fail-fast: false       # one ABI failing does not cancel the other: both logs are collected
+      matrix:
+        abi: [arm64-v8a, armeabi-v7a]   # keep in sync with abiFilters in app/build.gradle.kts
+    steps:
+      - uses: actions/checkout@v6
+      - name: Prepare project source (repository files or uploaded ZIP)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! -f ./gradlew ]]; then
+            shopt -s nullglob
+            candidates=()
+            for archive in ./*.zip; do
+              if unzip -Z1 "$archive" | grep -Eq '(^|/)gradlew$'; then
+                candidates+=("$archive")
+              fi
+            done
+            if [[ ${#candidates[@]} -ne 1 ]]; then
+              echo "Expected project files at the repository root, or exactly ONE project ZIP (containing gradlew) at the root; found ${#candidates[@]}. Delete older project ZIPs from the repository and run again."
+              exit 1
+            fi
+            mkdir -p "$RUNNER_TEMP/mhusiq-source"
+            unzip -q "${candidates[0]}" -d "$RUNNER_TEMP/mhusiq-source"
+            wrapper="$(find "$RUNNER_TEMP/mhusiq-source" -type f -name gradlew -print -quit)"
+            [[ -n "$wrapper" ]] || { echo "gradlew not found after extracting project ZIP"; exit 1; }
+            project_root="$(dirname "$wrapper")"
+            cp -a "$project_root"/. "$GITHUB_WORKSPACE"/
+          fi
+          test -f ./gradlew
+          test -f ./build_ffmpeg.sh
+          test -f ./.github/workflows/build.yml
+          chmod +x ./gradlew ./build_ffmpeg.sh ./tools/*.sh
+
+      - name: Compute native dependency cache fingerprint
+        id: native-inputs
+        run: |
+          set -euo pipefail
+          HASH="$(sha256sum build_ffmpeg.sh tools/build_video_subtitles.sh tools/build_video_libplacebo.sh | sha256sum | awk '{print $1}')"
+          echo "hash=$HASH" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare log folder
+        run: |
+          mkdir -p "$LOGDIR"
+          { echo "run: ${{ github.run_id }}  abi: ${{ matrix.abi }}  date: $(date -u)"; uname -a; } | tee "$LOGDIR/00-info.log"
+
+      - name: Restore FFmpeg cache
+        id: cache
+        uses: actions/cache@v5
+        with:
+          path: app/src/main/cpp/ffmpeg/${{ matrix.abi }}
+          key: ffmpeg-${{ matrix.abi }}-ndk${{ env.NDK_VERSION }}-${{ steps.native-inputs.outputs.hash }}
+
+      - name: Install host build tools
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          {
+            sudo apt-get update
+            sudo apt-get install -y build-essential cmake curl xz-utils bzip2 unzip pkg-config meson ninja-build nasm
+          } 2>&1 | tee "$LOGDIR/01-host-tools.log"
+
+      - name: Install NDK
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          {
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;${NDK_VERSION}"
+            echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+          } 2>&1 | tee "$LOGDIR/02-ndk.log"
+
+      - name: Build FFmpeg libraries
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          ABIS: ${{ matrix.abi }}
+        run: |
+          chmod +x build_ffmpeg.sh
+          ./build_ffmpeg.sh 2>&1 | tee "$LOGDIR/03-ffmpeg-build.log"
+
+      # libass is a required Video subtitle feature in release CI. Build it into the same
+      # per-ABI prefix as FFmpeg so CMake links the real static renderer and shaping stack.
+      - name: Build Video libass subtitle libraries
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          ABIS: ${{ matrix.abi }}
+          API: "24"
+        run: |
+          chmod +x tools/build_video_subtitles.sh
+          tools/build_video_subtitles.sh 2>&1 | tee "$LOGDIR/04-video-subtitles-build.log"
+
+      # libplacebo provides the optional GLES GPU color-management backend.
+      # Its EGL context is wrapped by the existing Video renderer; failure to
+      # initialize it at runtime retains the established GLES/CPU fallback.
+      - name: Build Video libplacebo OpenGL backend
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          ABIS: ${{ matrix.abi }}
+          API: "24"
+        run: |
+          chmod +x tools/build_video_libplacebo.sh
+          tools/build_video_libplacebo.sh 2>&1 | tee "$LOGDIR/05-video-libplacebo-build.log"
+
+      - name: Check FFmpeg, subtitles and libplacebo libraries
+        env:
+          ABIS: ${{ matrix.abi }}
+        run: |
+          {
+            for l in avcodec avformat avutil swscale swresample avfilter avdevice soxr dav1d xml2 mbedtls mbedx509 mbedcrypto; do
+              test -s "app/src/main/cpp/ffmpeg/${{ matrix.abi }}/lib/lib$l.a" || { echo "missing lib$l.a"; exit 1; }
+            done
+            tools/verify_video_subtitle_stack.sh
+            tools/verify_video_libplacebo_stack.sh
+            echo "all FFmpeg, Video subtitle and libplacebo libraries present"
+          } 2>&1 | tee "$LOGDIR/06-check-libs.log"
+
+      - name: Collect logs
+        if: always()
+        run: |
+          # FFmpeg and libass Meson/CMake detail logs explain cross-build failures.
+          # On a cache hit the build directories are absent, so search only when present.
+          mkdir -p "$LOGDIR"
+          for builddir in .ffmpeg-build .video-subtitle-build .video-placebo-build; do
+            if [[ -d "$builddir" ]]; then
+              while IFS= read -r f; do
+                cp "$f" "$LOGDIR/detail-$(echo "$f" | tr '/' '_')" || true
+              done < <(find "$builddir" \( -name config.log -o -name meson-log.txt -o -name CMakeError.log -o -name CMakeOutput.log \) 2>/dev/null || true)
+            fi
+          done
+          bash tools/make_error_summary.sh "$LOGDIR" "FFmpeg (${{ matrix.abi }})" 2>/dev/null || \
+            { grep -nEi 'error|fatal|failed|undefined reference|no such file|not found|cannot ' "$LOGDIR"/*.log > "$LOGDIR/ERRORS-summary.txt" || echo "no error lines found" > "$LOGDIR/ERRORS-summary.txt"; }
+          { echo "### Errors: FFmpeg (${{ matrix.abi }})"; echo '```'; tail -n 60 "$LOGDIR/ERRORS-summary.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: logs-ffmpeg-${{ matrix.abi }}
+          path: logs
+          if-no-files-found: ignore
+
+  # Phase 109/110: GitHub-hosted Linux provisions the pinned Android/Vulkan
+  # toolchain, compiles real shaderc + experimental Vulkan libplacebo for both
+  # app ABIs, and uploads the isolated outputs. These archives are NOT linked
+  # into the production APK; the current GLES path remains the production path.
+  vulkan-experimental:
+    name: Phase 109/110 Vulkan toolchain (${{ matrix.abi }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        abi: [arm64-v8a, armeabi-v7a]
+    env:
+      VULKAN_HEADERS_REF: v1.4.370
+      API: "29"
+      APP_STL: c++_shared
+      VULKAN_DEPS_ROOT: ${{ github.workspace }}/.video-vulkan-deps
+      LOGDIR: ${{ github.workspace }}/logs-vulkan
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Prepare project source (repository files or uploaded ZIP)
+        run: |
+          set -euo pipefail
+          if [[ ! -f ./gradlew ]]; then
+            shopt -s nullglob
+            candidates=()
+            for archive in ./*.zip; do
+              if unzip -Z1 "$archive" | grep -Eq '(^|/)gradlew$'; then
+                candidates+=("$archive")
+              fi
+            done
+            if [[ ${#candidates[@]} -ne 1 ]]; then
+              echo "Expected project files at the repository root, or exactly ONE project ZIP (containing gradlew) at the root; found ${#candidates[@]}. Keep only the current main project ZIP."
+              exit 1
+            fi
+            mkdir -p "$RUNNER_TEMP/mhusiq-source"
+            unzip -q "${candidates[0]}" -d "$RUNNER_TEMP/mhusiq-source"
+            wrapper="$(find "$RUNNER_TEMP/mhusiq-source" -type f -name gradlew -print -quit)"
+            [[ -n "$wrapper" ]] || { echo "gradlew not found after extracting project ZIP"; exit 1; }
+            project_root="$(dirname "$wrapper")"
+            cp -a "$project_root"/. "$GITHUB_WORKSPACE"/
+          fi
+          test -f ./gradlew
+          test -f ./app/build.gradle.kts
+          test -f ./tools/build_android_shaderc_ndk.sh
+          test -f ./tools/build_video_libplacebo_vulkan.sh
+          chmod +x ./gradlew ./tools/*.sh
+          mkdir -p "$LOGDIR"
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+
+
+      - name: Install host build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential git cmake ninja-build pkg-config python3-venv python3-pip unzip zip
+
+      - name: Install pinned Android SDK and NDK
+        run: |
+          set -euo pipefail
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          test -x "$SDKM"
+          echo "$ANDROID_HOME/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          yes | "$SDKM" --licenses >/dev/null || true
+          "$SDKM" "platforms;${ANDROID_PLATFORM}" "cmake;${CMAKE_VERSION}" "ndk;${NDK_VERSION}"
+          NDK="$ANDROID_HOME/ndk/$NDK_VERSION"
+          test -x "$NDK/ndk-build"
+          echo "ANDROID_NDK_HOME=$NDK" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$NDK" >> "$GITHUB_ENV"
+          echo "NDK=$NDK" >> "$GITHUB_ENV"
+          sed -n 's/^Pkg.Revision[[:space:]]*=/NDK revision:/p' "$NDK/source.properties"
+
+      - name: Install pinned Meson and Python Jinja2
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/mhusiq-vulkan-venv"
+          "$RUNNER_TEMP/mhusiq-vulkan-venv/bin/python" -m pip install --disable-pip-version-check 'meson==1.12.1' 'Jinja2>=3.1,<4'
+          echo "$RUNNER_TEMP/mhusiq-vulkan-venv/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/mhusiq-vulkan-venv/bin/meson" --version
+          "$RUNNER_TEMP/mhusiq-vulkan-venv/bin/python" -c 'import jinja2; print("Jinja2", jinja2.__version__)'
+
+      - name: Fetch pinned Vulkan-Headers registry
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$VULKAN_HEADERS_REF" https://github.com/KhronosGroup/Vulkan-Headers.git "$RUNNER_TEMP/Vulkan-Headers"
+          test -s "$RUNNER_TEMP/Vulkan-Headers/registry/vk.xml"
+          echo "VULKAN_REGISTRY=$RUNNER_TEMP/Vulkan-Headers/registry/vk.xml" >> "$GITHUB_ENV"
+          echo "VULKAN_HEADERS_COMMIT=$(git -C "$RUNNER_TEMP/Vulkan-Headers" rev-parse HEAD)" >> "$GITHUB_ENV"
+          echo "ABIS=${{ matrix.abi }}" >> "$GITHUB_ENV"
+
+      - name: Compute Vulkan dependency cache key
+        id: vulkan-inputs
+        run: |
+          set -euo pipefail
+          HASH="$(sha256sum tools/build_android_shaderc_ndk.sh tools/build_video_libplacebo_vulkan.sh tools/verify_video_vulkan_toolchain.sh | sha256sum | awk '{print $1}')"
+          echo "hash=$HASH" >> "$GITHUB_OUTPUT"
+
+      - name: Restore shaderc and Vulkan libplacebo cache
+        id: vulkan-cache
+        uses: actions/cache@v5
+        with:
+          path: |
+            .video-vulkan-deps/${{ matrix.abi }}
+            app/src/main/cpp/ffmpeg-vulkan/${{ matrix.abi }}
+          key: mhusiq-vulkan-${{ matrix.abi }}-ndk${{ env.NDK_VERSION }}-${{ env.VULKAN_HEADERS_REF }}-${{ steps.vulkan-inputs.outputs.hash }}
+
+      - name: Build real Android shaderc archive
+        if: steps.vulkan-cache.outputs.cache-hit != 'true'
+        env:
+          ABIS: ${{ matrix.abi }}
+        run: |
+          set -euo pipefail
+          tools/build_android_shaderc_ndk.sh 2>&1 | tee "$LOGDIR/01-shaderc-build.log"
+
+      - name: Phase 109 environment verification
+        run: |
+          set -euo pipefail
+          tools/verify_phase109_bootstrap.sh
+          tools/verify_phase110_github_actions.sh
+          tools/verify_phase112_hdr_transport_design.sh
+          tools/verify_phase113_hdr_metadata.sh
+          tools/verify_phase114_vulkan_prototype.sh
+          tools/verify_phase115_hdr_display_policy.sh
+          tools/verify_phase116_vulkan_lifecycle.sh
+          tools/verify_phase117_vulkan_performance.sh
+          tools/verify_phase118_regression_compatibility.sh
+          tools/verify_phase109_build_environment.sh 2>&1 | tee "$LOGDIR/02-phase109-environment.log"
+          tools/verify_video_vulkan_toolchain.sh 2>&1 | tee "$LOGDIR/03-vulkan-preflight.log"
+
+      - name: Phase 110 build experimental Vulkan libplacebo
+        if: steps.vulkan-cache.outputs.cache-hit != 'true'
+        env:
+          ABIS: ${{ matrix.abi }}
+        run: |
+          set -euo pipefail
+          tools/build_video_libplacebo_vulkan.sh 2>&1 | tee "$LOGDIR/04-vulkan-libplacebo-build.log"
+
+      - name: Verify Phase 110 Vulkan outputs
+        run: |
+          set -euo pipefail
+          ABI='${{ matrix.abi }}' tools/verify_phase110_vulkan_build.sh 2>&1 | tee "$LOGDIR/05-phase110-verification.log"
+          {
+            echo "MHUSIQ Phase 110 experimental Vulkan build"
+            echo "ABI: ${{ matrix.abi }}"
+            echo "NDK: $NDK_VERSION"
+            echo "Meson: $(meson --version)"
+            echo "Vulkan-Headers: $VULKAN_HEADERS_REF ($VULKAN_HEADERS_COMMIT)"
+            echo "libplacebo: v7.360.1"
+            echo "shaderc SHA-256: $(sha256sum ".video-vulkan-deps/${{ matrix.abi }}/lib/libshaderc.a" | awk '{print $1}')"
+            echo "libplacebo SHA-256: $(sha256sum "app/src/main/cpp/ffmpeg-vulkan/${{ matrix.abi }}/lib/libplacebo.a" | awk '{print $1}')"
+            echo "Production linkage: disabled; GLES remains production backend"
+          } > "PHASE110-${{ matrix.abi }}-BUILD-MANIFEST.txt"
+
+      - name: Phase 111 Vulkan integration audit
+        run: |
+          set -euo pipefail
+          ABI='${{ matrix.abi }}' tools/verify_phase111_vulkan_integration_audit.sh 2>&1 | tee "$LOGDIR/06-phase111-integration-audit.log"
+          {
+            echo "Phase 111 source/artifact integration audit: PASS"
+            echo "ABI: ${{ matrix.abi }}"
+            echo "Production backend: GLES (unchanged)"
+            echo "Experimental Vulkan linked into APK: no"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Phase 119 final production-readiness audit
+        env:
+          ABI: ${{ matrix.abi }}
+        run: |
+          set -euo pipefail
+          tools/verify_phase119_production_readiness.sh 2>&1 | tee "$LOGDIR/07-phase119-production-readiness.log"
+          tools/verify_phase120_vulkan_android_runtime.sh 2>&1 | tee "$LOGDIR/08-phase120-vulkan-android-runtime.log"
+          tools/verify_phase121_mediacodec_private_transport.sh 2>&1 | tee "$LOGDIR/09-phase121-mediacodec-private-transport.log"
+          tools/verify_phase123_vulkan_image_sampling.sh 2>&1 | tee "$LOGDIR/10-phase123-vulkan-image-sampling.log"
+          tools/verify_phase124_vulkan_swapchain_renderer.sh 2>&1 | tee "$LOGDIR/11-phase124-vulkan-swapchain.log"
+          tools/verify_phase125_vulkan_video_renderer.sh 2>&1 | tee "$LOGDIR/12-phase125-vulkan-video-renderer.log"
+          {
+            echo "Phase 119 source and CI production-readiness audit: PASS"
+            echo "Phase 121 PRIVATE ImageReader decoder routing source audit: PASS"
+            echo "ABI: ${{ matrix.abi }}"
+            echo "Production renderer: GLES/direct MediaCodec Surface"
+            echo "Experimental Vulkan linkage: disabled"
+            echo "Android APK/device validation: separate required evidence"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Collect Vulkan logs
+        if: always()
+        run: |
+          mkdir -p "$LOGDIR"
+          for builddir in .video-placebo-vulkan-build; do
+            if [[ -d "$builddir" ]]; then
+              while IFS= read -r f; do
+                cp "$f" "$LOGDIR/detail-$(echo "$f" | tr '/' '_')" || true
+              done < <(find "$builddir" \( -name meson-log.txt -o -name config.log \) 2>/dev/null || true)
+            fi
+          done
+          grep -nEi 'error|fatal|failed|undefined reference|no such file|not found|cannot ' "$LOGDIR"/*.log > "$LOGDIR/ERRORS-summary.txt" || echo 'No matching error lines.' > "$LOGDIR/ERRORS-summary.txt"
+          { echo "### Phase 109/110 Vulkan (${{ matrix.abi }})"; echo '```'; tail -n 80 "$LOGDIR/ERRORS-summary.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload experimental Vulkan outputs and logs
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: MHUSIQ-vulkan-${{ matrix.abi }}
+          include-hidden-files: true   # .video-vulkan-deps is hidden; the APK job needs it
+          path: |
+            app/src/main/cpp/ffmpeg-vulkan/${{ matrix.abi }}/
+            .video-vulkan-deps/${{ matrix.abi }}/
+            PHASE110-${{ matrix.abi }}-BUILD-MANIFEST.txt
+            logs-vulkan/
+          if-no-files-found: ignore
+          retention-days: 30
+
+  build:
+    name: Build APK
+    # Waits only for FFmpeg. The host tests (dsp-host-tests) run in parallel: if they fail the run still turns red,
+    # but you still get an installable APK from the same run.
+    needs: [ffmpeg, vulkan-experimental]
+    env:
+      HAS_RELEASE_KEY: ${{ secrets.MHUSIQ_KEYSTORE_BASE64 != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+      - name: Prepare project source (repository files or uploaded ZIP)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! -f ./gradlew ]]; then
+            shopt -s nullglob
+            candidates=()
+            for archive in ./*.zip; do
+              if unzip -Z1 "$archive" | grep -Eq '(^|/)gradlew$'; then
+                candidates+=("$archive")
+              fi
+            done
+            if [[ ${#candidates[@]} -ne 1 ]]; then
+              echo "Expected project files at the repository root, or exactly ONE project ZIP (containing gradlew) at the root; found ${#candidates[@]}. Delete older project ZIPs from the repository and run again."
+              exit 1
+            fi
+            mkdir -p "$RUNNER_TEMP/mhusiq-source"
+            unzip -q "${candidates[0]}" -d "$RUNNER_TEMP/mhusiq-source"
+            wrapper="$(find "$RUNNER_TEMP/mhusiq-source" -type f -name gradlew -print -quit)"
+            [[ -n "$wrapper" ]] || { echo "gradlew not found after extracting project ZIP"; exit 1; }
+            project_root="$(dirname "$wrapper")"
+            cp -a "$project_root"/. "$GITHUB_WORKSPACE"/
+          fi
+          test -f ./gradlew
+          test -f ./build_ffmpeg.sh
+          test -f ./.github/workflows/build.yml
+          chmod +x ./gradlew ./build_ffmpeg.sh ./tools/*.sh
+
+      - name: Compute native dependency cache fingerprint
+        id: native-inputs
+        run: |
+          set -euo pipefail
+          HASH="$(sha256sum build_ffmpeg.sh tools/build_video_subtitles.sh tools/build_video_libplacebo.sh | sha256sum | awk '{print $1}')"
+          echo "hash=$HASH" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Prepare log folder
+        run: |
+          mkdir -p "$LOGDIR"
+          { echo "run: ${{ github.run_id }}  date: $(date -u)"; uname -a; java -version 2>&1; } | tee "$LOGDIR/00-info.log"
+
+      - name: Static checks (toolchain, ABI matrix, JNI, legacy engines absent)
+        run: |
+          chmod +x tools/*.sh tools/*.py gradlew
+          python3 tools/verify_android_build_config.py 2>&1 | tee "$LOGDIR/00-android-build-config.log"
+          tools/verify_release_readiness.sh 2>&1 | tee "$LOGDIR/01-static-checks.log"
+          tools/verify_phase50_egl_thread_snapshot.sh
+          tools/verify_phase51_bridge_failure_safety.sh
+          tools/verify_phase60_ab_repeat.sh
+          tools/verify_phase61_video_audio_isolation.sh
+          tools/verify_phase62_video_audio_lifecycle.sh
+          tools/verify_phase63_video_output_routing.sh
+          tools/verify_phase64_audio_focus_isolation.sh
+          tools/verify_phase65_video_lifecycle.sh
+          tools/verify_phase66_video_native_serialization.sh
+          tools/verify_phase67_video_decoder_resources.sh
+          tools/verify_phase68_video_decoder_recovery.sh
+          tools/verify_phase69_video_decoder_runtime_recovery.sh
+          tools/verify_phase70_video_memory_safety.sh
+          tools/verify_phase71_surface_lifecycle.sh
+          tools/verify_phase72_video_lifecycle.sh
+          tools/verify_phase73_video_decoder_stress.sh
+          tools/verify_phase74_video_decoder_modes.sh
+          tools/verify_phase75_video_audio_engine.sh
+          tools/verify_phase76_video_audio_sync.sh
+          tools/verify_phase77_video_rendering.sh
+          tools/verify_phase78_subtitle_safety.sh
+          tools/verify_phase79_video_settings.sh
+          tools/verify_phase80_video_network.sh
+          tools/verify_phase81_cross_player_transitions.sh
+          tools/verify_phase82_video_performance.sh
+          tools/verify_phase83_release_gate.sh
+          tools/verify_phase84_subtitle_limits.sh
+          tools/verify_phase85_video_subtitle_build.sh
+          tools/verify_phase86_video_subtitle_isolation.sh
+          tools/verify_phase87_video_libass_linkage.sh
+          tools/verify_phase87_video_jni.sh
+          tools/verify_phase88_libass_rendering.sh
+          tools/verify_phase89_embedded_ass.sh
+          tools/verify_phase90_video_subtitle_fonts.sh
+          tools/verify_phase91_ci_libass.sh
+          tools/verify_phase92_video_colorspace.sh
+          tools/verify_phase93_hdr_tonemap.sh
+          tools/verify_phase94_hdr_precision.sh
+          tools/verify_phase95_hdr10plus.sh
+          tools/verify_phase96_libplacebo.sh
+          tools/verify_phase97_libplacebo_avframe.sh
+          tools/verify_phase98_hdr10plus_libplacebo.sh
+          tools/verify_phase99_dolby_vision_rpu.sh
+          tools/verify_phase100_hdr_output_surface.sh
+          tools/verify_phase101_external_oes_libplacebo.sh
+          tools/verify_phase110_github_actions.sh
+          tools/verify_phase125_vulkan_video_renderer.sh
+
+      - name: Restore FFmpeg libraries (arm64-v8a)
+        uses: actions/cache/restore@v5
+        with:
+          path: app/src/main/cpp/ffmpeg/arm64-v8a
+          key: ffmpeg-arm64-v8a-ndk${{ env.NDK_VERSION }}-${{ steps.native-inputs.outputs.hash }}
+          fail-on-cache-miss: true
+
+      - name: Restore FFmpeg libraries (armeabi-v7a)
+        uses: actions/cache/restore@v5
+        with:
+          path: app/src/main/cpp/ffmpeg/armeabi-v7a
+          key: ffmpeg-armeabi-v7a-ndk${{ env.NDK_VERSION }}-${{ steps.native-inputs.outputs.hash }}
+          fail-on-cache-miss: true
+
+      - name: Require complete Video subtitle and libplacebo libraries for both ABIs
+        env:
+          ABIS: "arm64-v8a armeabi-v7a"
+        run: |
+          tools/verify_video_subtitle_stack.sh
+          tools/verify_video_libplacebo_stack.sh
+
+      - name: Install Android SDK components
+        run: |
+          {
+            SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+            yes | "$SDKM" --licenses >/dev/null || true
+            "$SDKM" "platforms;${ANDROID_PLATFORM}" "build-tools;36.0.0" "ndk;${NDK_VERSION}" "cmake;${CMAKE_VERSION}"
+            echo "sdk.dir=$ANDROID_HOME" > local.properties
+          } 2>&1 | tee "$LOGDIR/02-sdk.log"
+
+      - uses: gradle/actions/setup-gradle@v5
+
+      # Phase 125: provide the ABI-matched shaderc archives built by the
+      # Vulkan toolchain matrix so CMake can enable the experimental frame renderer.
+      - name: Download experimental Vulkan toolchain outputs
+        uses: actions/download-artifact@v6
+        with:
+          pattern: MHUSIQ-vulkan-*
+          path: .
+          merge-multiple: true
+
+      - name: Require Phase 125 shaderc inputs for both ABIs
+        run: |
+          set -euo pipefail
+          for abi in arm64-v8a armeabi-v7a; do
+            test -s ".video-vulkan-deps/$abi/lib/libshaderc.a"
+            test -s ".video-vulkan-deps/$abi/include/shaderc/shaderc.h"
+          done
+
+      # Compile the production C++ player and output-rate adapter explicitly for
+      # every configured ABI before packaging the APK.
+      - name: Android NDK native build (both ABIs)
+        run: ./gradlew --no-daemon --console=plain --stacktrace :app:externalNativeBuildRelease 2>&1 | tee "$LOGDIR/02-native-build.log"
+
+      # Without a real release key the APK is signed with a TEST key. A fresh GitHub runner would create a new
+      # debug key every run, and Android refuses to update an app signed with a different key ("package conflicts",
+      # you would have to uninstall and lose the app data). So the test key is created once and kept in the cache:
+      # every build signed with it installs over the previous one. (If the cache entry expires after 7 unused days,
+      # a new key is made; uninstall once then.) Not used when the release key secret is set.
+      - name: Restore test signing key
+        id: testkey
+        if: env.HAS_RELEASE_KEY != 'true'
+        uses: actions/cache/restore@v5
+        with:
+          path: ~/.android/debug.keystore
+          key: mhusiq-test-keystore-v1
+
+      - name: Create and save test signing key (first run only)
+        if: env.HAS_RELEASE_KEY != 'true' && steps.testkey.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/.android
+          keytool -genkeypair -keystore ~/.android/debug.keystore -storepass android -alias androiddebugkey \
+            -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=MHUSIQ Test,O=MHUSIQ,C=US"
+          ls -l ~/.android/debug.keystore
+
+      - name: Save test signing key
+        if: env.HAS_RELEASE_KEY != 'true' && steps.testkey.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ~/.android/debug.keystore
+          key: mhusiq-test-keystore-v1
+
+      # A real signing key is optional for personal testing. Without it, the
+      # release variant is signed with the test key above and is NOT for publishing.
+      - name: Phase 121 decoder transport source verification
+        run: |
+          set -euo pipefail
+          tools/verify_phase121_mediacodec_private_transport.sh 2>&1 | tee "$LOGDIR/03-phase121-mediacodec-private-transport.log"
+
+      - name: Phase 122 Vulkan frame synchronization source verification
+        run: |
+          set -euo pipefail
+          tools/verify_phase122_vulkan_frame_sync.sh 2>&1 | tee "$LOGDIR/04-phase122-vulkan-frame-sync.log"
+
+      - name: Phase 123 Vulkan image sampling and ownership verification
+        run: |
+          set -euo pipefail
+          tools/verify_phase123_vulkan_image_sampling.sh 2>&1 | tee "$LOGDIR/05-phase123-vulkan-image-sampling.log"
+
+      - name: Phase 124 Vulkan swapchain presentation source verification
+        run: |
+          set -euo pipefail
+          tools/verify_phase124_vulkan_swapchain_renderer.sh 2>&1 | tee "$LOGDIR/06-phase124-vulkan-swapchain.log"
+
+      - name: Assemble release APK
+        env:
+          KS_B64: ${{ secrets.MHUSIQ_KEYSTORE_BASE64 }}
+          MHUSIQ_KEYSTORE_PASSWORD: ${{ secrets.MHUSIQ_KEYSTORE_PASSWORD }}
+          MHUSIQ_KEY_ALIAS: ${{ secrets.MHUSIQ_KEY_ALIAS }}
+          MHUSIQ_KEY_PASSWORD: ${{ secrets.MHUSIQ_KEY_PASSWORD }}
+        run: |
+          ARGS=()
+          VCODE="${{ github.event.inputs.version_code }}"
+          VNAME="${{ github.event.inputs.version_name }}"
+          [[ "$VCODE" =~ ^[0-9]+$ ]] || VCODE="${{ github.run_number }}"
+          ARGS+=("-PmhusiqVersionCode=$VCODE")
+          [[ -n "$VNAME" ]] && ARGS+=("-PmhusiqVersionName=$VNAME")
+          echo "versionCode=$VCODE versionName=${VNAME:-default}" | tee -a "$GITHUB_STEP_SUMMARY"
+          SIGNED=false
+          if [[ -n "${KS_B64:-}" ]]; then
+            [[ -n "${MHUSIQ_KEYSTORE_PASSWORD:-}" && -n "${MHUSIQ_KEY_ALIAS:-}" ]] || { echo "Keystore base64 was supplied but password or alias secret is missing."; exit 1; }
+            echo "$KS_B64" | base64 --decode > "$RUNNER_TEMP/release.jks"
+            export MHUSIQ_KEYSTORE="$RUNNER_TEMP/release.jks"
+            echo "Using configured release signing key."
+            SIGNED=true
+          else
+            ARGS+=(-PdebugSignRelease=true)
+            echo "No release keystore configured: release APK will be debug-signed for testing only."
+          fi
+          ./gradlew --no-daemon --console=plain --stacktrace "${ARGS[@]}" :app:assembleRelease 2>&1 | tee "$LOGDIR/04-gradle-assemble.log"
+          # Play Store bundle (.aab, for the Play Console upload) only with the real signing key.
+          if [[ "$SIGNED" == "true" ]]; then
+            ./gradlew --no-daemon --console=plain --stacktrace "${ARGS[@]}" :app:bundleRelease 2>&1 | tee "$LOGDIR/04-gradle-bundle.log"
+          fi
+          echo "SIGNED=$SIGNED" >> "$GITHUB_ENV"
+          echo "VNAME_OUT=${VNAME:-1.0.0}" >> "$GITHUB_ENV"
+          echo "VCODE_OUT=$VCODE" >> "$GITHUB_ENV"
+
+      - name: Verify release APK (ABIs, 16 KB alignment)
+        run: |
+          set -euo pipefail
+          RELEASE_APK=$(find app/build/outputs/apk/release -maxdepth 1 -name '*.apk' -print -quit)
+          [[ -n "$RELEASE_APK" ]] || { echo "Expected a release APK."; exit 1; }
+          REQUIRE_ZIPALIGN=1 tools/verify_apk_native.sh "$RELEASE_APK" 2>&1 | tee "$LOGDIR/06-verify-release-apk.log"
+
+      - name: Certificate fingerprint, checksums, R8 mapping
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp app/build/outputs/apk/release/*.apk dist/MHUSIQ-${VNAME_OUT}-${VCODE_OUT}.apk
+          cp app/build/outputs/bundle/release/*.aab dist/ 2>/dev/null || true
+          cp app/build/outputs/mapping/release/mapping.txt dist/mapping-${VCODE_OUT}.txt 2>/dev/null || true
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner -print | sort -V | tail -n1)"
+          "$APKSIGNER" verify --verbose --print-certs dist/MHUSIQ-*.apk 2>&1 | tee "$LOGDIR/07-apksigner.log"
+          (cd dist && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          APK_FILE="$(ls dist/MHUSIQ-*.apk | head -n1)"
+          {
+            echo "### MHUSIQ APK"
+            echo "- File: \`$(basename "$APK_FILE")\` ($(du -h "$APK_FILE" | cut -f1))"
+            echo "- versionName ${VNAME_OUT}, versionCode ${VCODE_OUT}"
+            echo "- Signing: $([[ "$SIGNED" == "true" ]] && echo "release key" || echo "TEST key (stable between builds, not for publishing)")"
+            echo "- Download: Actions run page > Artifacts > MHUSIQ-apk"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$SIGNED" != "true" ]]; then
+            echo "::warning::APK is signed with the TEST key (no MHUSIQ_KEYSTORE_BASE64 secret). Test only - not publishable."
+          fi
+
+      - name: Upload release candidate APK
+        uses: actions/upload-artifact@v6
+        with:
+          name: MHUSIQ-apk
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
+
+      # Quality gates. They run AFTER the APKs are built and uploaded, so a failing test or lint rule still turns
+      # the run red (nothing is skipped or weakened) but never prevents you from getting an installable APK.
+      # `if: always()` keeps the lint gate running when the unit tests fail, so one run reports both.
+      - name: Kotlin/JVM unit tests (required)
+        run: ./gradlew --no-daemon --console=plain --stacktrace testDebugUnitTest 2>&1 | tee "$LOGDIR/03-unit-tests.log"
+
+      - name: Android lint (required)
+        if: always()
+        run: ./gradlew --no-daemon --console=plain --stacktrace :app:lintDebug 2>&1 | tee "$LOGDIR/03-lint.log"
+
+      - name: Collect logs
+        if: always()
+        run: |
+          mkdir -p "$LOGDIR" "$LOGDIR/gradle-reports"
+          cp -r app/build/reports/. "$LOGDIR/gradle-reports/" 2>/dev/null || true
+          mkdir -p "$LOGDIR/test-results" && cp -r app/build/test-results/. "$LOGDIR/test-results/" 2>/dev/null || true
+          if [[ -d app/.cxx ]]; then
+            while IFS= read -r f; do
+              cp "$f" "$LOGDIR/cxx-$(echo "$f" | tr '/' '_')" || true
+            done < <(find app/.cxx \( -name '*.log' -o -name 'build_command.txt' \) 2>/dev/null | head -50 || true)
+          fi
+          bash tools/make_error_summary.sh "$LOGDIR" "Build APK" 2>/dev/null || \
+            { grep -nEi 'error|fatal|failed|undefined reference|no such file|not found|^e: ' "$LOGDIR"/*.log > "$LOGDIR/ERRORS-summary.txt" || echo "no error lines found" > "$LOGDIR/ERRORS-summary.txt"; }
+          { echo "### Errors: Build APK"; echo '```'; tail -n 60 "$LOGDIR/ERRORS-summary.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: logs-build-apk
+          path: logs
+          if-no-files-found: ignore
