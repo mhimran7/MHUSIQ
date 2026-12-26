@@ -521,7 +521,11 @@ jobs:
             ./gradlew --no-daemon --console=plain --stacktrace "${ARGS[@]}" :app:bundleRelease 2>&1 | tee "$LOGDIR/04-gradle-bundle.log"
           fi
           echo "SIGNED=$SIGNED" >> "$GITHUB_ENV"
-          echo "VNAME_OUT=${VNAME:-1.0.0}" >> "$GITHUB_ENV"
+          if [[ -z "$VNAME" ]]; then
+            VNAME="$(sed -nE 's/.*mhusiqVersionName.*\?:[[:space:]]*"([^"]+)".*/\1/p' app/build.gradle.kts | head -n1)"
+          fi
+          [[ -n "$VNAME" ]] || { echo "Could not derive versionName from app/build.gradle.kts"; exit 1; }
+          echo "VNAME_OUT=$VNAME" >> "$GITHUB_ENV"
           echo "VCODE_OUT=$VCODE" >> "$GITHUB_ENV"
 
       - name: Verify release APK (ABIs, 16 KB alignment)
